@@ -4,6 +4,8 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
   <title>NexLoc & Rancho TC</title>
+  <!-- NexLoc & Rancho TC v46 — funciona offline e sincroniza sozinho -->
+  <script>if('serviceWorker' in navigator){window.addEventListener('load',function(){navigator.serviceWorker.register('sw.js').catch(function(){});});}</script>
   <script src="https://cdn.tailwindcss.com"></script>
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
   <script defer src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
@@ -1375,7 +1377,7 @@
           headers: { 'x-equipe-token': token }
         }
       });
-      if (window._demo) { _dbOriginalDemo = null; travarEscritasDemo(); }
+      if (window._demo) { _dbOriginalDemo = null; travarEscritasDemo(); } else { aplicarFilaOffline(db); }
       return db;
     }
 
@@ -1385,6 +1387,167 @@
     function getPerfil() {
       return localStorage.getItem('nexloc_perfil') || 'Operador';
     }
+
+    // =========================================================================
+    // OFFLINE (v46): abre sem internet, guarda as alterações numa fila no
+    // celular e envia tudo sozinho quando a internet voltar.
+    // =========================================================================
+    const FILA_KEY = 'nexloc_fila_offline';
+    const FILA_FOTOS_KEY = 'nexloc_fila_fotos_offline';
+    const TABELA_STATE = { maquinas:'maquinas', sistemas_manutencao:'sistemas', servicos_maquina:'servicos', custos:'custos', implementos:'implementos', fazenda_lancamentos:'fazenda', lotes:'lotes', gado_grupos:'gadoGrupos', gado_eventos:'gadoEventos', atividades:'atividades', checklists:'checklists', contratos:'contratos', trabalhos_hora:'trabalhosHora', transportes_guincho:'guinchos', agenda_tecnica:'agenda', lote_manutencoes:'loteManutencoes', implemento_usos:'implementoUsos' };
+    let _sincronizandoFila = false;
+    function lerFila(k) { try { return JSON.parse(localStorage.getItem(k) || '[]'); } catch(e) { return []; } }
+    function salvarFila(k, f) { try { localStorage.setItem(k, JSON.stringify(f)); } catch(e) {} atualizarBannerOffline(); }
+    function totalFila() { return lerFila(FILA_KEY).length + lerFila(FILA_FOTOS_KEY).length; }
+    function atualizarBannerOffline(texto) {
+      const b = document.getElementById('offline-banner'); if (!b) return;
+      const n = totalFila();
+      if (texto) { b.classList.remove('hidden'); b.querySelector('div').textContent = texto; return; }
+      if (!navigator.onLine) {
+        b.classList.remove('hidden');
+        b.querySelector('div').textContent = '📴 Offline — o app continua funcionando com os dados do celular.' + (n ? ' ' + n + ' alteração(ões) aguardando para enviar.' : ' O que você lançar fica guardado e envia sozinho quando a internet voltar.');
+      } else if (n) {
+        b.classList.remove('hidden');
+        b.querySelector('div').textContent = '⟳ Sincronizando ' + n + ' alteração(ões) guardada(s) offline…';
+      } else b.classList.add('hidden');
+      const el = document.getElementById('status-sync');
+      if (el && !window._demo) el.textContent = !navigator.onLine ? ('📴 Offline' + (n ? ' • ' + n + ' aguardando' : '')) : (n ? '⟳ Sincronizando…' : el.textContent);
+    }
+    function ehErroRede(error) {
+      if (!error) return false;
+      const m = String(error.message || error).toLowerCase();
+      return !navigator.onLine || m.includes('failed to fetch') || m.includes('network') || m.includes('fetch') || m.includes('timeout') || m.includes('tempo esgotado');
+    }
+    function aplicarOtimista(op) {
+      const chave = TABELA_STATE[op.tabela]; if (!chave || !Array.isArray(state[chave])) return;
+      const lista = state[chave];
+      const casa = (item) => op.filtros.every(f => f.metodo !== 'eq' || String(item[f.coluna]) === String(f.valor));
+      if (op.tipo === 'insert' || op.tipo === 'upsert') {
+        (Array.isArray(op.payload) ? op.payload : [op.payload]).forEach(reg => {
+          if (reg && typeof reg === 'object') lista.unshift({ id: reg.id || ('offline-' + Date.now() + '-' + Math.random().toString(36).slice(2,8)), created_at: new Date().toISOString(), ...reg, _offline: true });
+        });
+      } else if (op.tipo === 'update') lista.forEach(item => { if (casa(item)) Object.assign(item, op.payload); });
+      else if (op.tipo === 'delete') state[chave] = lista.filter(item => !casa(item));
+    }
+    function enfileirar(op) {
+      const fila = lerFila(FILA_KEY);
+      fila.push({ ...op, quando: new Date().toISOString(), autor: getAutor() });
+      aplicarOtimista(op);
+      salvarFila(FILA_KEY, fila);
+      return { data: null, error: null, offline: true };
+    }
+    async function executarReal(op) {
+      const realFrom = db._realFrom || db.from.bind(db);
+      let q = op.tipo === 'delete' ? realFrom(op.tabela).delete()
+        : op.tipo === 'upsert' ? realFrom(op.tabela).upsert(op.payload, op.opcoes || undefined)
+        : realFrom(op.tabela)[op.tipo](op.payload);
+      (op.filtros || []).forEach(f => { if (typeof q[f.metodo] === 'function') q = q[f.metodo](f.coluna, f.valor); });
+      return await q;
+    }
+    async function sincronizarFila() {
+      if (_sincronizandoFila || window._demo || !navigator.onLine || !db) return;
+      if (!totalFila()) { atualizarBannerOffline(); return; }
+      _sincronizandoFila = true;
+      atualizarBannerOffline();
+      let descartadas = 0;
+      try {
+        // Fotos primeiro (os lançamentos apontam para elas)
+        let fotos = lerFila(FILA_FOTOS_KEY);
+        while (fotos.length && navigator.onLine) {
+          const f = fotos[0];
+          try {
+            const blob = await (await fetch(f.dataUrl)).blob();
+            const realStorage = db._realStorageFrom || db.storage.from.bind(db.storage);
+            const { error } = await realStorage(f.bucket).upload(f.caminho, blob, { upsert: true, contentType: f.tipo || undefined });
+            if (error) { if (ehErroRede(error)) break; descartadas++; }
+          } catch(e) { if (ehErroRede(e)) break; descartadas++; }
+          fotos.shift(); salvarFila(FILA_FOTOS_KEY, fotos);
+        }
+        let fila = lerFila(FILA_KEY);
+        while (fila.length && navigator.onLine) {
+          const op = fila[0];
+          let resultado;
+          try { resultado = await executarReal(op); }
+          catch(e) { if (ehErroRede(e)) break; resultado = { error: e }; }
+          if (resultado && resultado.error) {
+            if (ehErroRede(resultado.error)) break; // sem rede de verdade: mantém na fila
+            console.warn('Alteração offline descartada pelo banco:', op.tabela, resultado.error.message);
+            descartadas++;
+          }
+          fila.shift(); salvarFila(FILA_KEY, fila);
+        }
+      } finally {
+        _sincronizandoFila = false;
+        atualizarBannerOffline();
+      }
+      if (!totalFila()) {
+        if (descartadas) atualizarBannerOffline('⚠️ Sincronizado. ' + descartadas + ' alteração(ões) foram recusadas pelo banco e descartadas — confira os lançamentos.');
+        await carregarTudo();
+        if (!descartadas) atualizarBannerOffline();
+      }
+    }
+    function aplicarFilaOffline(cliente) {
+      if (cliente._filaOfflineAplicada) return;
+      cliente._filaOfflineAplicada = true;
+      cliente._realFrom = cliente.from.bind(cliente);
+      cliente._realStorageFrom = cliente.storage.from.bind(cliente.storage);
+      cliente.from = (tabela) => {
+        const q = cliente._realFrom(tabela);
+        ['insert','update','delete','upsert'].forEach(tipo => {
+          q[tipo] = (payload, opcoes) => {
+            const op = { tabela, tipo, payload: tipo === 'delete' ? null : payload, opcoes: opcoes || null, filtros: [] };
+            const builder = {
+              eq(c,v){ op.filtros.push({metodo:'eq',coluna:c,valor:v}); return builder; },
+              neq(c,v){ op.filtros.push({metodo:'neq',coluna:c,valor:v}); return builder; },
+              in(c,v){ op.filtros.push({metodo:'in',coluna:c,valor:v}); return builder; },
+              is(c,v){ op.filtros.push({metodo:'is',coluna:c,valor:v}); return builder; },
+              gt(c,v){ op.filtros.push({metodo:'gt',coluna:c,valor:v}); return builder; },
+              lt(c,v){ op.filtros.push({metodo:'lt',coluna:c,valor:v}); return builder; },
+              select(){ return builder; }, single(){ return builder; }, maybeSingle(){ return builder; },
+              then(resolve, reject) {
+                (async () => {
+                  if (!navigator.onLine) return enfileirar(op);
+                  try {
+                    const r = await executarReal(op);
+                    if (r && r.error && ehErroRede(r.error)) return enfileirar(op);
+                    return r;
+                  } catch(e) {
+                    if (ehErroRede(e)) return enfileirar(op);
+                    return { data: null, error: e };
+                  }
+                })().then(resolve, reject);
+              }
+            };
+            return builder;
+          };
+        });
+        return q;
+      };
+      // Foto offline: guarda no celular (até ~2,5 MB) e envia na sincronização
+      cliente.storage.from = (bucket) => {
+        const b = cliente._realStorageFrom(bucket);
+        const uploadReal = b.upload.bind(b);
+        b.upload = async (caminho, arquivo, opcoes) => {
+          if (navigator.onLine) {
+            try { const r = await uploadReal(caminho, arquivo, opcoes); if (!r.error || !ehErroRede(r.error)) return r; }
+            catch(e) { if (!ehErroRede(e)) return { data: null, error: e }; }
+          }
+          try {
+            if (!arquivo || arquivo.size > 2500000) return { data: null, error: { message: 'Foto grande demais para guardar offline. O lançamento pode ser salvo sem a foto; envie a foto quando a internet voltar.' } };
+            const dataUrl = await new Promise((res, rej) => { const fr = new FileReader(); fr.onload = () => res(fr.result); fr.onerror = rej; fr.readAsDataURL(arquivo); });
+            const fotos = lerFila(FILA_FOTOS_KEY);
+            fotos.push({ bucket, caminho, dataUrl, tipo: arquivo.type || '', quando: new Date().toISOString() });
+            salvarFila(FILA_FOTOS_KEY, fotos);
+            return { data: { path: caminho }, error: null, offline: true };
+          } catch(e) { return { data: null, error: { message: 'Não consegui guardar a foto offline: ' + e.message } }; }
+        };
+        return b;
+      };
+    }
+    window.addEventListener('online', () => { atualizarBannerOffline(); sincronizarFila(); });
+    window.addEventListener('offline', () => atualizarBannerOffline());
+    setInterval(() => { if (navigator.onLine && totalFila()) sincronizarFila(); }, 15000);
+
 
     // =========================================================================
     // USUÁRIOS CADASTRADOS (registro compartilhado em atividades, senha com hash)
@@ -1638,6 +1801,8 @@
         const subSalvo = localStorage.getItem('nexloc_sub_fazenda');
         if (subSalvo && ['lancamentos', 'implementos', 'lotes', 'estoque'].includes(subSalvo)) mudarSubFazenda(subSalvo);
       } catch (e) {}
+      atualizarBannerOffline();
+      sincronizarFila();
       assinarRealtime();
       setInterval(() => carregarTudo(false), 20000); // Sondagem de reforço a cada 20s
     }
@@ -1952,6 +2117,21 @@
         return;
       }
       initSupabaseClient();
+      if (!navigator.onLine) {
+        // Offline: usa a cópia do celular na hora, sem esperar a rede falhar
+        if (!window._cacheAplicado) {
+          try {
+            const cacheOff = JSON.parse(localStorage.getItem('nexloc_cache_v1') || 'null');
+            if (cacheOff) {
+              Object.assign(state, { maquinas: cacheOff.maquinas || [], sistemas: cacheOff.sistemas || [], servicos: cacheOff.servicos || [], custos: cacheOff.custos || [], implementos: cacheOff.implementos || [], fazenda: cacheOff.fazenda || [], lotes: cacheOff.lotes || [], gadoGrupos: cacheOff.gadoGrupos || [], gadoEventos: cacheOff.gadoEventos || [], atividades: cacheOff.atividades || [], exclusoes: cacheOff.exclusoes || [], checklists: cacheOff.checklists || [], contratos: cacheOff.contratos || [], trabalhosHora: cacheOff.trabalhosHora || [], guinchos: cacheOff.guinchos || [], agenda: cacheOff.agenda || [], loteManutencoes: cacheOff.loteManutencoes || [], implementoUsos: cacheOff.implementoUsos || [] });
+              window._cacheAplicado = true;
+            }
+          } catch(e) {}
+        }
+        await renderizarTudo();
+        atualizarBannerOffline();
+        return;
+      }
       if (mostrarFeedback) {
         const el0 = document.getElementById('status-sync');
         if (el0) el0.textContent = '⟳ Atualizando…';
@@ -2028,7 +2208,8 @@
       // Salva cópia local para funcionar com ligação fraca
       try {
         localStorage.setItem('nexloc_cache_v1', JSON.stringify({ quando: new Date().toISOString(), perfil: getPerfil(), usuario: getAutor(), maquinas: state.maquinas, sistemas: state.sistemas, servicos: state.servicos, custos: state.custos, implementos: state.implementos, fazenda: state.fazenda, lotes: state.lotes, gadoGrupos: state.gadoGrupos, gadoEventos: state.gadoEventos, atividades: state.atividades, exclusoes: state.exclusoes, checklists: state.checklists, contratos: state.contratos, trabalhosHora: state.trabalhosHora, guinchos: state.guinchos, agenda: state.agenda, loteManutencoes: state.loteManutencoes, implementoUsos: state.implementoUsos }));
-        document.getElementById('offline-banner')?.classList.add('hidden');
+        window._cacheAplicado = true;
+        if (!totalFila()) document.getElementById('offline-banner')?.classList.add('hidden'); else atualizarBannerOffline();
       } catch (e) {}
       await renderizarTudo();
       {
