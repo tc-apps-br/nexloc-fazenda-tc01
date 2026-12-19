@@ -1,5 +1,5 @@
-// NexLoc & Rancho TC v46 — abre sem internet (cache do app e das bibliotecas)
-const CACHE = 'nexloc-app-v46';
+// NexLoc & Rancho TC v47 — abre sem internet (cache do app e das bibliotecas)
+const CACHE = 'nexloc-app-v47';
 const ESSENCIAIS = ['./', './index.html'];
 
 self.addEventListener('install', (e) => {

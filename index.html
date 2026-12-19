@@ -54,6 +54,40 @@
           Entrar
         </button>
       </form>
+
+      <button type="button" id="btn-esqueci-senha" class="mt-4 text-sm font-bold text-green-800 underline">Esqueci a senha</button>
+
+      <div id="painel-recuperacao" class="hidden mt-4 text-left bg-green-50 border border-green-200 rounded-2xl p-4 space-y-3">
+        <p class="font-extrabold text-gray-900">Recuperar senha da equipe</p>
+        <p class="text-sm text-gray-600">Digite o e-mail do dono do app. Enviaremos um link para você criar uma senha nova. O link vale por pouco tempo.</p>
+        <div>
+          <label class="block text-xs font-bold uppercase text-gray-600 mb-1">E-mail do dono</label>
+          <input type="email" id="recuperacao-email" autocomplete="email" placeholder="seu e-mail"
+            class="w-full px-4 py-3 rounded-xl border border-gray-300 focus:ring-2 focus:ring-green-600 focus:outline-none text-base bg-white" />
+        </div>
+        <div id="recuperacao-msg" class="hidden text-sm p-3 rounded-xl"></div>
+        <button type="button" id="btn-enviar-recuperacao"
+          class="w-full py-3 rounded-xl bg-green-700 hover:bg-green-800 text-white font-bold shadow transition">Enviar link de recuperação</button>
+        <button type="button" id="btn-cancelar-recuperacao" class="w-full text-sm font-bold text-gray-500 underline">Voltar para entrar</button>
+      </div>
+
+      <form id="form-nova-senha" class="hidden mt-4 text-left bg-amber-50 border border-amber-300 rounded-2xl p-4 space-y-3">
+        <p class="font-extrabold text-gray-900">Criar nova senha da equipe</p>
+        <p class="text-sm text-gray-600">Você abriu o link de recuperação. Escolha a senha nova (mínimo 8 caracteres) e salve no Google Senhas.</p>
+        <div>
+          <label class="block text-xs font-bold uppercase text-gray-600 mb-1">Nova senha</label>
+          <input type="password" id="nova-senha" autocomplete="new-password" minlength="8" required placeholder="Mínimo 8 caracteres"
+            class="w-full px-4 py-3 rounded-xl border border-gray-300 focus:ring-2 focus:ring-green-600 focus:outline-none text-base bg-white" />
+        </div>
+        <div>
+          <label class="block text-xs font-bold uppercase text-gray-600 mb-1">Confirmar nova senha</label>
+          <input type="password" id="nova-senha-confirmar" autocomplete="new-password" minlength="8" required placeholder="Repita a senha nova"
+            class="w-full px-4 py-3 rounded-xl border border-gray-300 focus:ring-2 focus:ring-green-600 focus:outline-none text-base bg-white" />
+        </div>
+        <div id="nova-senha-msg" class="hidden text-sm p-3 rounded-xl"></div>
+        <button type="submit" id="btn-salvar-nova-senha"
+          class="w-full py-3 rounded-xl bg-green-700 hover:bg-green-800 text-white font-bold shadow transition">Salvar senha nova</button>
+      </form>
       <p class="text-xs text-gray-400 mt-5">NexLoc: (68) 98107-5100 / (68) 99996-0155</p>
       <p class="text-xs text-gray-400 mt-2">Se travar ao entrar, toque em <button onclick="localStorage.clear(); location.reload();" class="underline font-bold text-gray-500">limpar login salvo</button> e tente de novo.</p>
       <p id="login-status" class="text-xs text-gray-400 mt-1"></p>
@@ -1699,11 +1733,119 @@
       const nomeSalvo = localStorage.getItem('nexloc_usuario') || '';
       if (nomeSalvo) document.getElementById('login-nome').value = nomeSalvo;
 
-      if (token && Date.now() < expira) {
-        iniciarApp();
-      }
+      verificarRetornoRecuperacao().then((recuperando) => {
+        if (!recuperando && token && Date.now() < expira) iniciarApp();
+      });
       const statusEl = document.getElementById('login-status');
       if (statusEl) statusEl.textContent = window.supabase ? 'Banco conectado. Versão do app: ' + new Date(document.lastModified).toLocaleDateString('pt-BR') : 'Aviso: biblioteca do banco ainda não carregou — aguarde a internet.';
+    });
+
+
+    // =========================================================================
+    // RECUPERAÇÃO DE SENHA DA EQUIPE (link por e-mail do dono)
+    // O banco só aceita redefinir se o e-mail confirmado for o e-mail
+    // reservado ao dono (equipe_definir_senha). Nenhum e-mail é revelado aqui.
+    // =========================================================================
+    let _clienteAuth = null;
+    function clienteAuth() {
+      if (_clienteAuth) return _clienteAuth;
+      if (!window.supabase) return null;
+      _clienteAuth = window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY, {
+        auth: { detectSessionInUrl: true, persistSession: true, storageKey: 'nexloc_auth_recuperacao', autoRefreshToken: false }
+      });
+      return _clienteAuth;
+    }
+    function msgRecuperacao(elId, texto, ok) {
+      const el = document.getElementById(elId);
+      if (!el) return;
+      el.textContent = texto;
+      el.className = 'text-sm p-3 rounded-xl ' + (ok ? 'bg-green-100 border border-green-300 text-green-800' : 'bg-red-50 border border-red-300 text-red-700');
+      el.classList.remove('hidden');
+    }
+    function mostrarNovaSenha() {
+      document.getElementById('painel-recuperacao').classList.add('hidden');
+      document.getElementById('form-nova-senha').classList.remove('hidden');
+      const inp = document.getElementById('nova-senha');
+      if (inp) setTimeout(() => inp.focus(), 50);
+    }
+    async function verificarRetornoRecuperacao() {
+      const params = new URLSearchParams(location.search);
+      const veioDoLink = params.get('recuperar') === '1' || /access_token=/.test(location.hash || '');
+      if (!veioDoLink) return false;
+      const cli = clienteAuth();
+      if (!cli) return false;
+      try {
+        const { data } = await cli.auth.getSession();
+        if (data && data.session) { mostrarNovaSenha(); return true; }
+        // Link aberto mas sessão ainda não pronta: mostra o painel com aviso
+        document.getElementById('painel-recuperacao').classList.remove('hidden');
+        msgRecuperacao('recuperacao-msg', 'O link de recuperação expirou ou já foi usado. Peça um link novo abaixo.', false);
+        return true;
+      } catch (e) { return false; }
+    }
+    document.getElementById('btn-esqueci-senha').addEventListener('click', () => {
+      document.getElementById('painel-recuperacao').classList.toggle('hidden');
+      const inp = document.getElementById('recuperacao-email');
+      if (inp) setTimeout(() => inp.focus(), 50);
+    });
+    document.getElementById('btn-cancelar-recuperacao').addEventListener('click', () => {
+      document.getElementById('painel-recuperacao').classList.add('hidden');
+    });
+    document.getElementById('btn-enviar-recuperacao').addEventListener('click', async () => {
+      const email = document.getElementById('recuperacao-email').value.trim();
+      const btn = document.getElementById('btn-enviar-recuperacao');
+      if (!email || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) {
+        return msgRecuperacao('recuperacao-msg', 'Digite um e-mail válido.', false);
+      }
+      const cli = clienteAuth();
+      if (!cli) return msgRecuperacao('recuperacao-msg', 'Banco ainda não carregou. Verifique a internet e tente de novo.', false);
+      btn.disabled = true; btn.textContent = 'Enviando...';
+      try {
+        const { error } = await cli.auth.signInWithOtp({
+          email,
+          options: { emailRedirectTo: location.origin + location.pathname + '?recuperar=1' }
+        });
+        if (error) throw error;
+        msgRecuperacao('recuperacao-msg', 'Se este for o e-mail do dono, o link de recuperação foi enviado. Abra seu e-mail, toque no link e crie a senha nova. Confira também o spam.', true);
+      } catch (err) {
+        const m = String(err && err.message || err);
+        msgRecuperacao('recuperacao-msg', /rate|limit|seconds/i.test(m)
+          ? 'Muitos pedidos seguidos. Aguarde alguns minutos e tente de novo.'
+          : 'Não foi possível enviar agora. Verifique a internet e tente de novo.', false);
+      } finally {
+        btn.disabled = false; btn.textContent = 'Enviar link de recuperação';
+      }
+    });
+    document.getElementById('form-nova-senha').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const nova = document.getElementById('nova-senha').value;
+      const confirmar = document.getElementById('nova-senha-confirmar').value;
+      const btn = document.getElementById('btn-salvar-nova-senha');
+      if (nova.length < 8) return msgRecuperacao('nova-senha-msg', 'A senha precisa ter pelo menos 8 caracteres.', false);
+      if (nova !== confirmar) return msgRecuperacao('nova-senha-msg', 'As duas senhas não são iguais. Confira e tente de novo.', false);
+      const cli = clienteAuth();
+      if (!cli) return msgRecuperacao('nova-senha-msg', 'Banco ainda não carregou. Verifique a internet e tente de novo.', false);
+      btn.disabled = true; btn.textContent = 'Salvando...';
+      try {
+        const { error } = await cli.rpc('equipe_definir_senha', { senha: nova, primeira: false });
+        if (error) throw error;
+        try { await cli.auth.signOut(); } catch (e2) {}
+        document.getElementById('form-nova-senha').classList.add('hidden');
+        document.getElementById('form-nova-senha').reset();
+        history.replaceState(null, '', location.pathname);
+        const erroEl = document.getElementById('login-erro');
+        erroEl.textContent = '✅ Senha nova salva! Entre com seu nome (Tiago) e a senha nova. Salve ela no Google Senhas para não perder de novo.';
+        erroEl.className = 'bg-green-50 border border-green-300 text-green-800 text-sm p-3 rounded-xl';
+        document.getElementById('login-nome').value = 'Tiago';
+        document.getElementById('login-senha').focus();
+      } catch (err) {
+        const m = String(err && err.message || err);
+        msgRecuperacao('nova-senha-msg', /e-mail reservado|Confirme o e-mail/i.test(m)
+          ? 'Este e-mail não é o e-mail do dono do app, então a senha não foi alterada. Peça o link usando o e-mail do dono.'
+          : (/8 a 128/.test(m) ? 'Use uma senha de 8 a 128 caracteres.' : 'Não foi possível salvar a senha nova: ' + m), false);
+      } finally {
+        btn.disabled = false; btn.textContent = 'Salvar senha nova';
+      }
     });
 
     document.getElementById('form-login').addEventListener('submit', async (e) => {
